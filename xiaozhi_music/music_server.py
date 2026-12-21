@@ -159,14 +159,37 @@ def qr_new():
 
 
 _qr_cache = {"key": "", "ts": 0.0, "svg": ""}
+_qr_watching = set()
+
+
+def qr_watch(key, tries=60, interval=3):
+    """后台替这个 key 轮询扫码结果：这样直接打开 /qr.svg 扫码也能登录成功"""
+    if not key or key in _qr_watching:
+        return
+    _qr_watching.add(key)
+
+    def run():
+        try:
+            for _ in range(tries):
+                r = qr_check(key)
+                if r.get("code") in (800, 803) or not r.get("ok"):
+                    return
+                time.sleep(interval)
+            print("[qr] 二维码等待超时，放弃：%s" % key)
+        finally:
+            _qr_watching.discard(key)
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def qr_cached(force=False):
     """二维码缓存：90 秒内复用同一张，方便把 /qr.svg 直接当图片用"""
     if not force and _qr_cache["svg"] and time.time() - _qr_cache["ts"] < 90:
+        qr_watch(_qr_cache["key"])
         return _qr_cache["key"], _qr_cache["svg"]
     key, url, svg = qr_new()
     _qr_cache.update({"key": key, "ts": time.time(), "svg": svg or ""})
+    qr_watch(key)
     return key, svg
 
 
@@ -675,6 +698,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/qr":
             try:
                 key, url, svg = qr_new()
+                qr_watch(key)
                 return self._json({"ok": True, "key": key, "url": url, "svg": svg})
             except Exception as e:
                 return self._json({"ok": False, "message": "生成二维码失败：%s" % e})
