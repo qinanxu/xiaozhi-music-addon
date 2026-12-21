@@ -39,7 +39,7 @@ _started = time.time()
 # ---- 网易云登录态 ----------------------------------------------------------
 # 三种来源，优先级从高到低：应用配置(phone/password) > music_u Cookie > 匿名
 MUSIC_U = (os.environ.get("MUSIC_U") or "").strip()
-LOGIN = {"logged_in": False, "nickname": "", "mode": "匿名"}
+LOGIN = {"logged_in": False, "nickname": "", "mode": "匿名", "need_relogin": False}
 _session_ready = False
 
 
@@ -103,6 +103,7 @@ def do_login(account, password):
         _cache.clear()
         _resolved.clear()
         if ok:
+            LOGIN["need_relogin"] = False
             print("[init] 网易云登录成功：%s" % LOGIN["nickname"])
             return True, "登录成功"
         return False, "登录返回异常，请检查账号密码"
@@ -110,6 +111,72 @@ def do_login(account, password):
         print("[warn] 登录失败:", e)
         _refresh_login_state()
         return False, "登录失败：%s" % e
+
+
+def remember_account(account, password):
+    """可选：把账号密码存到容器里，Cookie 过期时自动重登（明文存储，600 权限）"""
+    try:
+        d = {"password": password}
+        if account.isdigit():
+            d["phone"] = account
+        else:
+            d["email"] = account
+        path = "/app/login.json"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        print("[init] 已记住账号（/app/login.json），过期后会自动重登")
+        return True
+    except Exception as e:
+        print("[warn] 记住账号失败:", e)
+        return False
+
+
+def ensure_login_alive():
+    """登录态掉了就续期，续不上就用记住的账号重登；都不行就标记需要重新登录"""
+    if _refresh_login_state():
+        return True
+    if MUSIC_U:
+        try:
+            from pyncm.apis.login import LoginRefreshToken
+            LoginRefreshToken()
+            if _refresh_login_state():
+                _save_cookie()
+                print("[login] 登录态已续期")
+                return True
+        except Exception as e:
+            print("[warn] 续期失败:", e)
+    cfg = _read_cfg()
+    ident = cfg.get("phone") or cfg.get("email")
+    if ident and cfg.get("password"):
+        ok, msg = do_login(ident, cfg["password"])
+        if ok:
+            print("[login] 已用记住的账号自动重新登录")
+            return True
+        print("[warn] 自动重登失败：%s" % msg)
+    if MUSIC_U or ident:
+        LOGIN["need_relogin"] = True
+        LOGIN["mode"] = "登录已失效，请重新登录"
+        print("[warn] 登录态失效，已退回匿名，请到面板重新登录")
+    return False
+
+
+def _login_watchdog(interval=6 * 3600):
+    """每 6 小时检查一次登录态，别让它静默过期"""
+    while True:
+        time.sleep(interval)
+        try:
+            if not ensure_login_alive():
+                _refresh_login_state()
+                if LOGIN["need_relogin"]:
+                    print("[warn] 登录态仍失效，等待重新登录")
+            else:
+                _save_cookie()
+        except Exception as e:
+            print("[warn] login watchdog:", e)
 
 
 def apply_login():
@@ -352,6 +419,9 @@ code{background:#0f1219;padding:2px 6px;border-radius:6px;font-size:12px}
   <div class="row"><input id="acc" placeholder="手机号或邮箱" autocomplete="username"></div>
   <div class="row"><input id="pwd" type="password" placeholder="密码" autocomplete="current-password"
        onkeydown="if(event.key==='Enter')login()"></div>
+  <div class="row" style="align-items:center;font-size:13px;color:#8b94a7">
+    <label><input type="checkbox" id="rem" style="width:auto;margin-right:6px">记住账号，Cookie 过期自动重登</label>
+  </div>
   <div class="row"><button onclick="login()">登录网易云</button></div>
   <div id="lout" style="font-size:14px;color:#b9c2d4"></div>
 </div>
@@ -359,7 +429,7 @@ code{background:#0f1219;padding:2px 6px;border-radius:6px;font-size:12px}
 async function loadMode(){
   try{
     const r=await fetch('/health');const j=await r.json();
-    document.getElementById('mode').textContent=j.mode||'匿名';
+    document.getElementById('mode').textContent=(j.mode||'匿名')+(j.need_relogin?'（登录已过期，请重新登录）':'');
   }catch(e){}
 }
 async function login(){
@@ -371,7 +441,8 @@ async function login(){
   try{
     const r=await fetch('/login',{method:'POST',
       headers:{'Content-Type':'application/x-www-form-urlencoded'},
-      body:'account='+encodeURIComponent(acc)+'&password='+encodeURIComponent(pwd)});
+      body:'account='+encodeURIComponent(acc)+'&password='+encodeURIComponent(pwd)
+         +'&remember='+(document.getElementById('rem').checked?'1':'0')});
     const j=await r.json();
     out.innerHTML=j.ok?'<span class="ok">✓ '+j.message+'（'+j.nickname+'）</span>'
                       :'<span class="err">'+j.message+'</span>';
@@ -438,7 +509,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             return self._json({"ok": True, "port": PORT, "uptime": int(time.time() - _started),
                                "login": LOGIN["logged_in"], "nickname": LOGIN["nickname"],
-                               "mode": LOGIN["mode"]})
+                               "mode": LOGIN["mode"], "need_relogin": LOGIN["need_relogin"]})
 
         if path == "/stream_pcm":
             song = (qs.get("song") or [""])[0].strip()
@@ -526,16 +597,22 @@ class Handler(BaseHTTPRequestHandler):
         form = parse_qs(raw)
         account = (form.get("account") or [""])[0].strip()
         password = (form.get("password") or [""])[0]
+        remember = (form.get("remember") or [""])[0] == "1"
         if not account or not password:
             return self._json({"ok": False, "message": "账号和密码都要填"}, 400)
         ok, msg = do_login(account, password)
+        if ok and remember:
+            remember_account(account, password)
+            msg = "登录成功，已记住账号（过期自动重登）"
         return self._json({"ok": ok, "message": msg, "nickname": LOGIN["nickname"],
-                           "mode": LOGIN["mode"]})
+                           "mode": LOGIN["mode"], "need_relogin": LOGIN["need_relogin"]})
 
 
 def main():
     apply_login()
     ensure_session()
+    threading.Thread(target=_login_watchdog, daemon=True).start()
+    print("[init] 登录守护线程已启动（每 6 小时校验一次）", flush=True)
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print("小智音乐接口服务已启动: http://0.0.0.0:%d" % PORT, flush=True)
     srv.serve_forever()
