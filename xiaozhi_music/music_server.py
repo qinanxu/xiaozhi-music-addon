@@ -36,6 +36,29 @@ _resolved = {}      # song_id -> (url, ts)
 _cache = {}         # query -> (payload, ts)
 _started = time.time()
 
+# 可选：填入网易云登录后的 MUSIC_U Cookie，可播放会员/付费歌曲的完整版。
+# 支持热加载：应用配置里填 music_u，或容器环境变量 MUSIC_U。
+MUSIC_U = (os.environ.get("MUSIC_U") or "").strip()
+
+
+def load_options():
+    """从 HA 应用配置 /data/options.json 读取 music_u（有就覆盖环境变量）"""
+    global MUSIC_U
+    try:
+        with open("/data/options.json", "r", encoding="utf-8") as f:
+            opt = json.load(f)
+        v = (opt.get("music_u") or "").strip()
+        if v:
+            MUSIC_U = v
+            print("[init] 已从应用配置读取 MUSIC_U")
+    except Exception:
+        pass
+
+
+def _is_trial(item):
+    """网易云对匿名用户/未购买用户只返回试听片段，靠 freeTrialInfo 判断"""
+    return bool(item.get("freeTrialInfo"))
+
 # 明显不是原唱/不适合点播的关键词
 BAD_WORDS = ("伴奏", "钢琴版", "翻唱", "cover", "remix", "dj", "纯音乐",
              "片段", "剪辑", "铃声", "karaoke", "instrumental", "抖音")
@@ -44,7 +67,13 @@ BAD_WORDS = ("伴奏", "钢琴版", "翻唱", "cover", "remix", "dj", "纯音乐
 def ensure_session():
     with _session_lock:
         try:
-            pyncm.SetCurrentSession(pyncm.CreateNewSession())
+            session = pyncm.CreateNewSession()
+            if MUSIC_U:
+                try:
+                    session.cookies.set("MUSIC_U", MUSIC_U, domain=".music.163.com")
+                except Exception as e:
+                    print("[warn] set cookie:", e)
+            pyncm.SetCurrentSession(session)
         except Exception as e:
             print("[warn] session init:", e)
 
@@ -77,10 +106,11 @@ def score(s, want_song, want_artist):
 
 # 用来在排序里带上查询上下文
 def resolve_song(song, artist):
-    """按歌名/歌手搜到一首可播放的曲子"""
+    """按歌名/歌手搜到一首**能完整播放**的曲子（跳过 30/45 秒试听片段）"""
+    fallback = None
     for query in [(song + " " + artist).strip(), song]:
         try:
-            res = cloudsearch.GetSearchResult(query, stype=1, limit=8)
+            res = cloudsearch.GetSearchResult(query, stype=1, limit=10)
         except Exception as e:
             print("[warn] search failed:", e)
             continue
@@ -93,25 +123,38 @@ def resolve_song(song, artist):
         except Exception as e:
             print("[warn] url failed:", e)
             continue
-        urls = {}
+        items = {}
         for item in detail.get("data") or []:
             if item.get("url"):
-                urls[item["id"]] = item["url"]
+                items[item["id"]] = item
 
-        candidates = [s for s in songs if s["id"] in urls]
+        candidates = [s for s in songs if s["id"] in items]
         if not candidates:
             continue
-        best = max(candidates, key=lambda s: score(s, song, artist))
+        # 先按歌名/歌手打分排序，再在能完整播放的里面挑最好的
+        candidates.sort(key=lambda s: score(s, song, artist), reverse=True)
+        full = [s for s in candidates if not _is_trial(items[s["id"]])]
+        pool = full or candidates
+        best = pool[0]
+        item = items[best["id"]]
         artists = best.get("ar") or [{}]
-        print("[pick] %s - %s (id %s)" % (
-            artists[0].get("name", "") if artists else "", best.get("name", ""), best["id"]))
-        return {
+        trial = _is_trial(item)
+        print("[pick]%s %s - %s (id %s) %s" % (
+            " [试听]" if trial else "",
+            artists[0].get("name", "") if artists else "", best.get("name", ""), best["id"],
+            ("%.0fs" % ((item.get("time") or 0) / 1000.0))))
+        picked = {
             "id": best["id"],
             "title": best.get("name", ""),
             "artist": artists[0].get("name", "") if artists else "",
-            "url": urls[best["id"]],
+            "url": item["url"],
+            "duration": int((item.get("time") or 0) / 1000),
+            "trial": trial,
         }
-    return None
+        if not trial:
+            return picked
+        fallback = fallback or picked   # 实在没有完整版，先记住这首试听做兜底
+    return fallback
 
 
 def get_audio_url(song_id):
@@ -252,7 +295,8 @@ class Handler(BaseHTTPRequestHandler):
                 "artist": found["artist"],
                 "audio_url": self._host() + "/audio/%s" % found["id"],
                 "lyric_url": self._host() + "/lyric/%s" % found["id"],
-                "duration": 0,
+                "duration": found.get("duration") or 0,
+                "trial": bool(found.get("trial")),
             }
             _cache[key] = (payload, time.time())
             print("[ok] %s -> %s - %s" % (key, payload["artist"], payload["title"]))
@@ -266,7 +310,8 @@ class Handler(BaseHTTPRequestHandler):
             url = get_audio_url(song_id)
             if not url:
                 return self._json({"error": "no url"}, 404)
-            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*",
+                                                       "Referer": "https://music.163.com/"})
             try:
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     self.send_response(200)
@@ -276,11 +321,17 @@ class Handler(BaseHTTPRequestHandler):
                     if length:
                         self.send_header("Content-Length", length)
                     self.end_headers()
+                    sent = 0
                     while True:
                         chunk = resp.read(65536)
                         if not chunk:
                             break
                         self.wfile.write(chunk)
+                        sent += len(chunk)
+                    if length and sent != int(length):
+                        print("[warn] audio 传输不完整 id=%s: %d/%s" % (song_id, sent, length))
+                    else:
+                        print("[audio] id=%s 已发送 %.2f MB" % (song_id, sent / 1048576.0))
             except Exception as e:
                 print("[warn] audio proxy failed:", e)
             return
@@ -296,6 +347,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    load_options()
     ensure_session()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print("小智音乐接口服务已启动: http://0.0.0.0:%d" % PORT, flush=True)
