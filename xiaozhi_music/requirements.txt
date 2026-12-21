@@ -1,0 +1,4 @@
+requests
+coloredlogs
+tqdm
+mutagen
