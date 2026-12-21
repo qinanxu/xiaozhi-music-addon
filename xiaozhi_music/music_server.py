@@ -42,15 +42,24 @@ MUSIC_U = (os.environ.get("MUSIC_U") or "").strip()
 
 
 def load_options():
-    """从 HA 应用配置 /data/options.json 读取 music_u（有就覆盖环境变量）"""
+    """读取 MUSIC_U：应用配置 /data/options.json、环境变量、或 /app/music_u.txt"""
     global MUSIC_U
+    for path in ("/data/options.json", "/app/music_u.json"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                v = (json.load(f).get("music_u") or "").strip()
+            if v:
+                MUSIC_U = v
+                print("[init] 已从 %s 读取 MUSIC_U" % path)
+                return
+        except Exception:
+            continue
     try:
-        with open("/data/options.json", "r", encoding="utf-8") as f:
-            opt = json.load(f)
-        v = (opt.get("music_u") or "").strip()
+        with open("/app/music_u.txt", "r", encoding="utf-8") as f:
+            v = f.read().strip()
         if v:
             MUSIC_U = v
-            print("[init] 已从应用配置读取 MUSIC_U")
+            print("[init] 已从 /app/music_u.txt 读取 MUSIC_U")
     except Exception:
         pass
 
@@ -58,6 +67,26 @@ def load_options():
 def _is_trial(item):
     """网易云对匿名用户/未购买用户只返回试听片段，靠 freeTrialInfo 判断"""
     return bool(item.get("freeTrialInfo"))
+
+
+def _raw_track(song_id):
+    """pyncm 拿不到 url 时的兜底：直接打网易云老接口（能拿到 30/45 秒试听片段）"""
+    try:
+        req = urllib.request.Request(
+            "https://music.163.com/api/song/enhance/player/url",
+            data=("ids=%%5B%d%%5D&br=128000" % song_id).encode(),
+            headers={"User-Agent": UA,
+                     "Content-Type": "application/x-www-form-urlencoded",
+                     "Referer": "https://music.163.com/",
+                     "Cookie": "os=pc; appver=2.9.7"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+        for it in data.get("data") or []:
+            if it.get("url"):
+                return it
+    except Exception as e:
+        print("[warn] raw url failed:", e)
+    return None
 
 # 明显不是原唱/不适合点播的关键词
 BAD_WORDS = ("伴奏", "钢琴版", "翻唱", "cover", "remix", "dj", "纯音乐",
@@ -106,8 +135,9 @@ def score(s, want_song, want_artist):
 
 # 用来在排序里带上查询上下文
 def resolve_song(song, artist):
-    """按歌名/歌手搜到一首**能完整播放**的曲子（跳过 30/45 秒试听片段）"""
-    fallback = None
+    """按歌名/歌手搜到最合适的一首：歌手对得上就放这首（哪怕只有 30/45 秒试听），
+    否则优先选能完整播放的版本。返回里带 duration 和 trial 标记。"""
+    picks = []
     for query in [(song + " " + artist).strip(), song]:
         try:
             res = cloudsearch.GetSearchResult(query, stype=1, limit=10)
@@ -128,14 +158,29 @@ def resolve_song(song, artist):
             if item.get("url"):
                 items[item["id"]] = item
 
-        candidates = [s for s in songs if s["id"] in items]
+        # 批量接口对部分付费歌会返回空 url，对高分候选单独再问一次（常能拿到 30/45 秒试听）
+        ranked = sorted(songs, key=lambda s: score(s, song, artist), reverse=True)
+        for s in ranked[:3]:
+            if s["id"] in items:
+                continue
+            try:
+                one = track.GetTrackAudio([s["id"]], bitrate=128000, encodeType="mp3")
+                for it in one.get("data") or []:
+                    if it.get("url"):
+                        items[it["id"]] = it
+            except Exception as e:
+                print("[warn] retry url failed:", e)
+            if s["id"] not in items:
+                it = _raw_track(s["id"])
+                if it:
+                    items[it["id"]] = it
+
+        candidates = [s for s in ranked if s["id"] in items]
         if not candidates:
             continue
         # 先按歌名/歌手打分排序，再在能完整播放的里面挑最好的
         candidates.sort(key=lambda s: score(s, song, artist), reverse=True)
-        full = [s for s in candidates if not _is_trial(items[s["id"]])]
-        pool = full or candidates
-        best = pool[0]
+        best = candidates[0]
         item = items[best["id"]]
         artists = best.get("ar") or [{}]
         trial = _is_trial(item)
@@ -151,10 +196,19 @@ def resolve_song(song, artist):
             "duration": int((item.get("time") or 0) / 1000),
             "trial": trial,
         }
-        if not trial:
-            return picked
-        fallback = fallback or picked   # 实在没有完整版，先记住这首试听做兜底
-    return fallback
+        picks.append((score(best, song, artist), picked))
+
+    if not picks:
+        return None
+    # 歌手对得上（>=6 分）最可信，哪怕只有试听片段也放这首原唱
+    strong = [p for sc, p in picks if sc >= 6]
+    if strong:
+        return strong[0]
+    # 否则优先能完整播放的版本，最后才退回试听
+    full = [p for sc, p in picks if not p["trial"]]
+    if full:
+        return full[0]
+    return picks[0][1]
 
 
 def get_audio_url(song_id):
