@@ -113,6 +113,73 @@ def do_login(account, password):
         return False, "登录失败：%s" % e
 
 
+def qr_new():
+    """申请二维码登录令牌，返回 (unikey, 二维码里的链接, SVG 图)"""
+    ensure_session()
+    from pyncm.apis.login import LoginQrcodeUnikey, GetLoginQRCodeUrl
+    r = LoginQrcodeUnikey()
+    key = r.get("unikey") or (r.get("data") or {}).get("unikey")
+    if not key:
+        raise RuntimeError("申请二维码失败：%s" % r)
+    url = GetLoginQRCodeUrl(key)
+    svg = None
+    try:
+        import io
+        import qrcode
+        import qrcode.image.svg
+        img = qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage, box_size=10, border=2)
+        buf = io.BytesIO()
+        img.save(buf)
+        svg = buf.getvalue().decode("utf-8", "ignore")
+    except Exception as e:
+        print("[warn] 生成二维码图失败:", e)
+    print("[qr] 已生成登录二维码 key=%s" % key)
+    return key, url, svg
+
+
+def qr_check(key):
+    """查扫码结果：800 过期 / 801 等待扫码 / 802 已扫码待确认 / 803 成功"""
+    try:
+        from pyncm.apis.login import LoginQrcodeCheck
+        r = LoginQrcodeCheck(key)
+        code = r.get("code")
+        msg = {800: "二维码已过期，请刷新", 801: "等待手机扫码", 802: "已扫码，请在手机上确认",
+               803: "登录成功"}.get(code, str(r.get("message") or code))
+        if code == 803:
+            _save_cookie()
+            _cache.clear()
+            _resolved.clear()
+            LOGIN["need_relogin"] = False
+            ok = _refresh_login_state()
+            print("[qr] 扫码登录成功：%s" % LOGIN["nickname"])
+            return {"ok": True, "code": 803, "message": "登录成功：" + (LOGIN["nickname"] or ""),
+                    "nickname": LOGIN["nickname"], "mode": LOGIN["mode"], "logged_in": ok}
+        return {"ok": True, "code": code, "message": msg, "logged_in": LOGIN["logged_in"]}
+    except Exception as e:
+        print("[warn] 查扫码状态失败:", e)
+        return {"ok": False, "code": -1, "message": "查询失败：%s" % e}
+
+
+def apply_cookie(mu):
+    """直接粘贴 MUSIC_U Cookie 登录（绕开验证码最稳的方式）"""
+    global MUSIC_U
+    mu = (mu or "").strip()
+    if "MUSIC_U=" in mu:
+        mu = mu.split("MUSIC_U=", 1)[1].split(";")[0].strip()
+    if len(mu) < 20:
+        return False, "Cookie 看起来不对（太短）"
+    MUSIC_U = mu
+    ensure_session(force=True)
+    if not _refresh_login_state():
+        return False, "Cookie 无效或已过期，请重新复制"
+    _save_cookie()
+    _cache.clear()
+    _resolved.clear()
+    LOGIN["need_relogin"] = False
+    print("[init] 用粘贴的 MUSIC_U 登录成功：%s" % LOGIN["nickname"])
+    return True, "登录成功：" + (LOGIN["nickname"] or "")
+
+
 def remember_account(account, password):
     """可选：把账号密码存到容器里，Cookie 过期时自动重登（明文存储，600 权限）"""
     try:
@@ -416,13 +483,22 @@ code{background:#0f1219;padding:2px 6px;border-radius:6px;font-size:12px}
   <div class="sub" style="margin:22px 0 8px;border-top:1px solid #262b36;padding-top:16px">
     网易云账号：<span id="mode">读取中…</span>
   </div>
+  <div class="row"><button onclick="qrLogin()">扫码登录网易云（推荐，不用密码不弹验证码）</button></div>
+  <div id="qwrap" style="display:none;text-align:center;margin:10px 0">
+    <div id="qimg" style="background:#fff;display:inline-block;padding:8px;border-radius:8px;width:200px;height:200px"></div>
+    <div id="qtip" style="font-size:13px;color:#8b94a7;margin-top:6px"></div>
+  </div>
+  <div class="sub" style="margin:16px 0 6px;font-size:13px;color:#8b94a7">方式二：手机号 / 邮箱 + 密码（网易云可能要求人机验证，失败就用上面扫码）</div>
   <div class="row"><input id="acc" placeholder="手机号或邮箱" autocomplete="username"></div>
   <div class="row"><input id="pwd" type="password" placeholder="密码" autocomplete="current-password"
        onkeydown="if(event.key==='Enter')login()"></div>
   <div class="row" style="align-items:center;font-size:13px;color:#8b94a7">
     <label><input type="checkbox" id="rem" style="width:auto;margin-right:6px">记住账号，Cookie 过期自动重登</label>
   </div>
-  <div class="row"><button onclick="login()">登录网易云</button></div>
+  <div class="row"><button onclick="login()">用密码登录</button></div>
+  <div class="sub" style="margin:16px 0 6px;font-size:13px;color:#8b94a7">方式三：直接粘贴 MUSIC_U Cookie（浏览器登录 music.163.com 后 F12 → Application → Cookies 复制）</div>
+  <div class="row"><input id="mu" placeholder="MUSIC_U=..." onkeydown="if(event.key==='Enter')cookieLogin()"></div>
+  <div class="row"><button onclick="cookieLogin()">用 Cookie 登录</button></div>
   <div id="lout" style="font-size:14px;color:#b9c2d4"></div>
 </div>
 <script>
@@ -451,6 +527,48 @@ async function login(){
   }catch(e){out.innerHTML='<span class="err">请求失败：'+e+'</span>';}
 }
 loadMode();
+async function qrLogin(){
+  const out=document.getElementById('lout');
+  const wrap=document.getElementById('qwrap');
+  const tip=document.getElementById('qtip');
+  out.textContent='申请二维码…';
+  try{
+    const r=await fetch('/qr');const j=await r.json();
+    if(!j.ok){out.innerHTML='<span class="err">'+j.message+'</span>';return;}
+    out.textContent='';
+    wrap.style.display='block';
+    document.getElementById('qimg').innerHTML=j.svg||'';
+    tip.textContent='用手机网易云 App 扫码 → 手机上点确认';
+    const key=j.key;
+    const timer=setInterval(async()=>{
+      try{
+        const c=await (await fetch('/qr/check?key='+encodeURIComponent(key))).json();
+        if(c.code===803){
+          clearInterval(timer);
+          wrap.style.display='none';
+          out.innerHTML='<span class="ok">✓ '+c.message+'</span>';
+          loadMode();
+        }else if(c.code===802){tip.textContent='已扫码，请在手机点「确认登录」';}
+        else if(c.code===800){clearInterval(timer);tip.textContent='二维码过期了，再点一次按钮';}
+        else if(c.message){tip.textContent=c.message;}
+      }catch(e){}
+    },2500);
+    setTimeout(()=>clearInterval(timer),180000);
+  }catch(e){out.innerHTML='<span class="err">请求失败：'+e+'</span>';}
+}
+async function cookieLogin(){
+  const mu=document.getElementById('mu').value.trim();
+  const out=document.getElementById('lout');
+  if(!mu){out.innerHTML='<span class="err">先粘贴 Cookie</span>';return;}
+  out.textContent='校验中…';
+  try{
+    const j=await (await fetch('/cookie',{method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:'music_u='+encodeURIComponent(mu)})).json();
+    out.innerHTML=j.ok?'<span class="ok">✓ '+j.message+'</span>':'<span class="err">'+j.message+'</span>';
+    if(j.ok){document.getElementById('mu').value='';loadMode();}
+  }catch(e){out.innerHTML='<span class="err">请求失败：'+e+'</span>';}
+}
 async function go(){
   const song=document.getElementById('song').value.trim();
   const artist=document.getElementById('artist').value.trim();
@@ -510,6 +628,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "port": PORT, "uptime": int(time.time() - _started),
                                "login": LOGIN["logged_in"], "nickname": LOGIN["nickname"],
                                "mode": LOGIN["mode"], "need_relogin": LOGIN["need_relogin"]})
+
+        if path == "/qr":
+            try:
+                key, url, svg = qr_new()
+                return self._json({"ok": True, "key": key, "url": url, "svg": svg})
+            except Exception as e:
+                return self._json({"ok": False, "message": "生成二维码失败：%s" % e})
+
+        if path == "/qr/check":
+            key = (qs.get("key") or [""])[0]
+            if not key:
+                return self._json({"ok": False, "message": "缺少 key"}, 400)
+            return self._json(qr_check(key))
 
         if path == "/stream_pcm":
             song = (qs.get("song") or [""])[0].strip()
@@ -590,11 +721,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        if parsed.path != "/login":
+        if parsed.path not in ("/login", "/cookie"):
             return self._json({"error": "not found", "path": parsed.path}, 404)
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length).decode("utf-8", "ignore") if length else ""
         form = parse_qs(raw)
+        if parsed.path == "/cookie":
+            ok, msg = apply_cookie((form.get("music_u") or [""])[0])
+            return self._json({"ok": ok, "message": msg, "nickname": LOGIN["nickname"],
+                               "mode": LOGIN["mode"], "need_relogin": LOGIN["need_relogin"]},
+                              200 if ok else 400)
         account = (form.get("account") or [""])[0].strip()
         password = (form.get("password") or [""])[0]
         remember = (form.get("remember") or [""])[0] == "1"
