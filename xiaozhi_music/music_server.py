@@ -43,10 +43,30 @@ LOGIN = {"logged_in": False, "nickname": "", "mode": "匿名", "need_relogin": F
 _session_ready = False
 
 
+def _state_path(name):
+    """/data 是 HA 给应用的持久目录（升级应用也不丢），拿不到才退回 /app"""
+    for d in ("/data", "/app"):
+        try:
+            if os.path.isdir(d) and os.access(d, os.W_OK):
+                return os.path.join(d, name)
+        except Exception:
+            pass
+    return "/app/" + name
+
+
+def _find_state(name):
+    for d in ("/data", "/app"):
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
 def _read_cfg():
-    """合并 /data/options.json（HA 应用配置）和 /app/login.json 的账号信息"""
+    """合并 /data/options.json（HA 应用配置）和 login.json 的账号信息"""
     cfg = {}
-    for path in ("/data/options.json", "/app/login.json"):
+    paths = ["/data/options.json", _find_state("login.json") or "/data/login.json"]
+    for path in paths:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 d = json.load(f)
@@ -60,15 +80,16 @@ def _read_cfg():
 
 
 def _save_cookie():
-    """把登录后拿到的 MUSIC_U 存到 /app/music_u.txt，重启后免登录"""
+    """把登录后拿到的 MUSIC_U 存到持久目录，重启后免登录"""
     global MUSIC_U
     try:
         mu = pyncm.GetCurrentSession().cookies.get("MUSIC_U")
         if mu:
             MUSIC_U = mu
-            with open("/app/music_u.txt", "w", encoding="utf-8") as f:
+            path = _state_path("music_u.txt")
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(mu)
-            print("[init] 已保存登录 Cookie 到 /app/music_u.txt")
+            print("[init] 已保存登录 Cookie 到 %s" % path)
     except Exception as e:
         print("[warn] save cookie:", e)
 
@@ -168,9 +189,14 @@ def apply_cookie(mu):
         mu = mu.split("MUSIC_U=", 1)[1].split(";")[0].strip()
     if len(mu) < 20:
         return False, "Cookie 看起来不对（太短）"
+    old = MUSIC_U
     MUSIC_U = mu
     ensure_session(force=True)
     if not _refresh_login_state():
+        # 验证失败要把原来的登录态还原，别把好的 Cookie 冲掉
+        MUSIC_U = old
+        ensure_session(force=True)
+        _refresh_login_state()
         return False, "Cookie 无效或已过期，请重新复制"
     _save_cookie()
     _cache.clear()
@@ -188,14 +214,14 @@ def remember_account(account, password):
             d["phone"] = account
         else:
             d["email"] = account
-        path = "/app/login.json"
+        path = _state_path("login.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(d, f)
         try:
             os.chmod(path, 0o600)
         except Exception:
             pass
-        print("[init] 已记住账号（/app/login.json），过期后会自动重登")
+        print("[init] 已记住账号（%s），过期后会自动重登" % path)
         return True
     except Exception as e:
         print("[warn] 记住账号失败:", e)
@@ -254,10 +280,12 @@ def apply_login():
         MUSIC_U = cfg["music_u"]
     if not MUSIC_U:
         try:
-            with open("/app/music_u.txt", "r", encoding="utf-8") as f:
-                MUSIC_U = f.read().strip()
+            p = _find_state("music_u.txt")
+            if p:
+                with open(p, "r", encoding="utf-8") as f:
+                    MUSIC_U = f.read().strip()
                 if MUSIC_U:
-                    print("[init] 已复用 /app/music_u.txt 里的登录 Cookie")
+                    print("[init] 已复用 %s 里的登录 Cookie" % p)
         except Exception:
             pass
     ensure_session()
