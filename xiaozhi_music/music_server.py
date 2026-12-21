@@ -158,6 +158,18 @@ def qr_new():
     return key, url, svg
 
 
+_qr_cache = {"key": "", "ts": 0.0, "svg": ""}
+
+
+def qr_cached(force=False):
+    """二维码缓存：90 秒内复用同一张，方便把 /qr.svg 直接当图片用"""
+    if not force and _qr_cache["svg"] and time.time() - _qr_cache["ts"] < 90:
+        return _qr_cache["key"], _qr_cache["svg"]
+    key, url, svg = qr_new()
+    _qr_cache.update({"key": key, "ts": time.time(), "svg": svg or ""})
+    return key, svg
+
+
 def qr_check(key):
     """查扫码结果：800 过期 / 801 等待扫码 / 802 已扫码待确认 / 803 成功"""
     try:
@@ -511,23 +523,26 @@ code{background:#0f1219;padding:2px 6px;border-radius:6px;font-size:12px}
   <div class="sub" style="margin:22px 0 8px;border-top:1px solid #262b36;padding-top:16px">
     网易云账号：<span id="mode">读取中…</span>
   </div>
-  <div class="row"><button onclick="qrLogin()">扫码登录网易云（推荐，不用密码不弹验证码）</button></div>
+  <div class="row"><button onclick="qrLogin()">扫码登录网易云（手机 App 扫一下就行）</button></div>
   <div id="qwrap" style="display:none;text-align:center;margin:10px 0">
     <div id="qimg" style="background:#fff;display:inline-block;padding:8px;border-radius:8px;width:200px;height:200px"></div>
     <div id="qtip" style="font-size:13px;color:#8b94a7;margin-top:6px"></div>
   </div>
-  <div class="sub" style="margin:16px 0 6px;font-size:13px;color:#8b94a7">方式二：手机号 / 邮箱 + 密码（网易云可能要求人机验证，失败就用上面扫码）</div>
-  <div class="row"><input id="acc" placeholder="手机号或邮箱" autocomplete="username"></div>
-  <div class="row"><input id="pwd" type="password" placeholder="密码" autocomplete="current-password"
-       onkeydown="if(event.key==='Enter')login()"></div>
-  <div class="row" style="align-items:center;font-size:13px;color:#8b94a7">
-    <label><input type="checkbox" id="rem" style="width:auto;margin-right:6px">记住账号，Cookie 过期自动重登</label>
-  </div>
-  <div class="row"><button onclick="login()">用密码登录</button></div>
-  <div class="sub" style="margin:16px 0 6px;font-size:13px;color:#8b94a7">方式三：直接粘贴 MUSIC_U Cookie（浏览器登录 music.163.com 后 F12 → Application → Cookies 复制）</div>
-  <div class="row"><input id="mu" placeholder="MUSIC_U=..." onkeydown="if(event.key==='Enter')cookieLogin()"></div>
-  <div class="row"><button onclick="cookieLogin()">用 Cookie 登录</button></div>
   <div id="lout" style="font-size:14px;color:#b9c2d4"></div>
+  <details style="margin-top:14px">
+    <summary style="font-size:13px;color:#8b94a7;cursor:pointer">备用方式（一般用不到）</summary>
+    <div class="sub" style="margin:12px 0 6px;font-size:13px;color:#8b94a7">粘贴 MUSIC_U：浏览器登录 music.163.com → F12 → Application → Cookies → 复制 MUSIC_U</div>
+    <div class="row"><input id="mu" placeholder="MUSIC_U=..." onkeydown="if(event.key==='Enter')cookieLogin()"></div>
+    <div class="row"><button onclick="cookieLogin()">用 Cookie 登录</button></div>
+    <div class="sub" style="margin:14px 0 6px;font-size:13px;color:#8b94a7">手机号 + 密码（网易云常弹人机验证，多数会失败）</div>
+    <div class="row"><input id="acc" placeholder="手机号或邮箱" autocomplete="username"></div>
+    <div class="row"><input id="pwd" type="password" placeholder="密码" autocomplete="current-password"
+         onkeydown="if(event.key==='Enter')login()"></div>
+    <div class="row" style="align-items:center;font-size:13px;color:#8b94a7">
+      <label><input type="checkbox" id="rem" style="width:auto;margin-right:6px">记住账号（仅密码登录成功时有用）</label>
+    </div>
+    <div class="row"><button onclick="login()">用密码登录</button></div>
+  </details>
 </div>
 <script>
 async function loadMode(){
@@ -663,6 +678,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "key": key, "url": url, "svg": svg})
             except Exception as e:
                 return self._json({"ok": False, "message": "生成二维码失败：%s" % e})
+
+        if path == "/qr.svg":
+            try:
+                key, svg = qr_cached(qs.get("fresh") == ["1"])
+                if not svg:
+                    return self._json({"ok": False, "message": "生成二维码失败（缺少 qrcode 库）"}, 500)
+                return self._text(svg, ctype="image/svg+xml")
+            except Exception as e:
+                return self._json({"ok": False, "message": "生成二维码失败：%s" % e}, 500)
 
         if path == "/qr/check":
             key = (qs.get("key") or [""])[0]
