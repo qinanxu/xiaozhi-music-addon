@@ -36,32 +36,128 @@ _resolved = {}      # song_id -> (url, ts)
 _cache = {}         # query -> (payload, ts)
 _started = time.time()
 
-# 可选：填入网易云登录后的 MUSIC_U Cookie，可播放会员/付费歌曲的完整版。
-# 支持热加载：应用配置里填 music_u，或容器环境变量 MUSIC_U。
+# ---- 网易云登录态 ----------------------------------------------------------
+# 三种来源，优先级从高到低：应用配置(phone/password) > music_u Cookie > 匿名
 MUSIC_U = (os.environ.get("MUSIC_U") or "").strip()
+LOGIN = {"logged_in": False, "nickname": "", "mode": "匿名"}
+_session_ready = False
 
 
-def load_options():
-    """读取 MUSIC_U：应用配置 /data/options.json、环境变量、或 /app/music_u.txt"""
-    global MUSIC_U
-    for path in ("/data/options.json", "/app/music_u.json"):
+def _read_cfg():
+    """合并 /data/options.json（HA 应用配置）和 /app/login.json 的账号信息"""
+    cfg = {}
+    for path in ("/data/options.json", "/app/login.json"):
         try:
             with open(path, "r", encoding="utf-8") as f:
-                v = (json.load(f).get("music_u") or "").strip()
-            if v:
-                MUSIC_U = v
-                print("[init] 已从 %s 读取 MUSIC_U" % path)
-                return
+                d = json.load(f)
         except Exception:
             continue
+        for k in ("phone", "email", "password", "music_u"):
+            v = d.get(k)
+            if isinstance(v, str) and v.strip():
+                cfg[k] = v.strip()
+    return cfg
+
+
+def _save_cookie():
+    """把登录后拿到的 MUSIC_U 存到 /app/music_u.txt，重启后免登录"""
+    global MUSIC_U
     try:
-        with open("/app/music_u.txt", "r", encoding="utf-8") as f:
-            v = f.read().strip()
-        if v:
-            MUSIC_U = v
-            print("[init] 已从 /app/music_u.txt 读取 MUSIC_U")
+        mu = pyncm.GetCurrentSession().cookies.get("MUSIC_U")
+        if mu:
+            MUSIC_U = mu
+            with open("/app/music_u.txt", "w", encoding="utf-8") as f:
+                f.write(mu)
+            print("[init] 已保存登录 Cookie 到 /app/music_u.txt")
+    except Exception as e:
+        print("[warn] save cookie:", e)
+
+
+def _refresh_login_state():
+    try:
+        from pyncm.apis.login import GetCurrentLoginStatus
+        r = GetCurrentLoginStatus()
+        prof = (r.get("profile") or {}) if isinstance(r, dict) else {}
+        LOGIN["nickname"] = prof.get("nickname") or ""
+        LOGIN["logged_in"] = bool(prof.get("userId"))
     except Exception:
-        pass
+        LOGIN["logged_in"] = False
+        LOGIN["nickname"] = ""
+    LOGIN["mode"] = ("已登录：" + LOGIN["nickname"]) if LOGIN["logged_in"] else "匿名"
+    return LOGIN["logged_in"]
+
+
+def do_login(account, password):
+    """用手机号/邮箱 + 密码登录，成功后复用登录态"""
+    ensure_session()
+    try:
+        if account.isdigit() and len(account) >= 8:
+            from pyncm.apis.login import LoginViaCellphone
+            LoginViaCellphone(phone=account, password=password, ctcode=86)
+        else:
+            from pyncm.apis.login import LoginViaEmail
+            LoginViaEmail(email=account, password=password)
+        _save_cookie()
+        ok = _refresh_login_state()
+        # 登录态变了，之前按匿名缓存的歌和试听地址全部作废
+        _cache.clear()
+        _resolved.clear()
+        if ok:
+            print("[init] 网易云登录成功：%s" % LOGIN["nickname"])
+            return True, "登录成功"
+        return False, "登录返回异常，请检查账号密码"
+    except Exception as e:
+        print("[warn] 登录失败:", e)
+        _refresh_login_state()
+        return False, "登录失败：%s" % e
+
+
+def apply_login():
+    """启动时按配置准备登录态"""
+    global MUSIC_U
+    cfg = _read_cfg()
+    if cfg.get("music_u"):
+        MUSIC_U = cfg["music_u"]
+    if not MUSIC_U:
+        try:
+            with open("/app/music_u.txt", "r", encoding="utf-8") as f:
+                MUSIC_U = f.read().strip()
+                if MUSIC_U:
+                    print("[init] 已复用 /app/music_u.txt 里的登录 Cookie")
+        except Exception:
+            pass
+    ensure_session()
+    if MUSIC_U and _refresh_login_state():
+        return True
+    ident = cfg.get("phone") or cfg.get("email")
+    pwd = cfg.get("password")
+    if ident and pwd:
+        ok, msg = do_login(ident, pwd)
+        if ok:
+            return True
+        print("[warn] 配置里的账号登录失败，先用匿名模式：%s" % msg)
+    _refresh_login_state()
+    print("[init] 当前音源模式：%s" % LOGIN["mode"])
+    return LOGIN["logged_in"]
+
+
+def ensure_session(force=False):
+    """只在没有会话时创建，避免每次点歌把登录态冲掉"""
+    global _session_ready
+    with _session_lock:
+        if _session_ready and not force:
+            return
+        try:
+            session = pyncm.CreateNewSession()
+            if MUSIC_U:
+                try:
+                    session.cookies.set("MUSIC_U", MUSIC_U, domain=".music.163.com")
+                except Exception as e:
+                    print("[warn] set cookie:", e)
+            pyncm.SetCurrentSession(session)
+            _session_ready = True
+        except Exception as e:
+            print("[warn] session init:", e)
 
 
 def _is_trial(item):
@@ -91,20 +187,6 @@ def _raw_track(song_id):
 # 明显不是原唱/不适合点播的关键词
 BAD_WORDS = ("伴奏", "钢琴版", "翻唱", "cover", "remix", "dj", "纯音乐",
              "片段", "剪辑", "铃声", "karaoke", "instrumental", "抖音")
-
-
-def ensure_session():
-    with _session_lock:
-        try:
-            session = pyncm.CreateNewSession()
-            if MUSIC_U:
-                try:
-                    session.cookies.set("MUSIC_U", MUSIC_U, domain=".music.163.com")
-                except Exception as e:
-                    print("[warn] set cookie:", e)
-            pyncm.SetCurrentSession(session)
-        except Exception as e:
-            print("[warn] session init:", e)
 
 
 def score(s, want_song, want_artist):
@@ -264,8 +346,40 @@ code{background:#0f1219;padding:2px 6px;border-radius:6px;font-size:12px}
   <div class="row"><button onclick="go()">搜歌试听</button></div>
   <audio id="au" controls></audio>
   <div id="out"></div>
+  <div class="sub" style="margin:22px 0 8px;border-top:1px solid #262b36;padding-top:16px">
+    网易云账号：<span id="mode">读取中…</span>
+  </div>
+  <div class="row"><input id="acc" placeholder="手机号或邮箱" autocomplete="username"></div>
+  <div class="row"><input id="pwd" type="password" placeholder="密码" autocomplete="current-password"
+       onkeydown="if(event.key==='Enter')login()"></div>
+  <div class="row"><button onclick="login()">登录网易云</button></div>
+  <div id="lout" style="font-size:14px;color:#b9c2d4"></div>
 </div>
 <script>
+async function loadMode(){
+  try{
+    const r=await fetch('/health');const j=await r.json();
+    document.getElementById('mode').textContent=j.mode||'匿名';
+  }catch(e){}
+}
+async function login(){
+  const acc=document.getElementById('acc').value.trim();
+  const pwd=document.getElementById('pwd').value;
+  const out=document.getElementById('lout');
+  if(!acc||!pwd){out.innerHTML='<span class="err">账号密码都要填</span>';return;}
+  out.textContent='登录中…';
+  try{
+    const r=await fetch('/login',{method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:'account='+encodeURIComponent(acc)+'&password='+encodeURIComponent(pwd)});
+    const j=await r.json();
+    out.innerHTML=j.ok?'<span class="ok">✓ '+j.message+'（'+j.nickname+'）</span>'
+                      :'<span class="err">'+j.message+'</span>';
+    document.getElementById('pwd').value='';
+    loadMode();
+  }catch(e){out.innerHTML='<span class="err">请求失败：'+e+'</span>';}
+}
+loadMode();
 async function go(){
   const song=document.getElementById('song').value.trim();
   const artist=document.getElementById('artist').value.trim();
@@ -276,7 +390,9 @@ async function go(){
     const r=await fetch('/stream_pcm?song='+encodeURIComponent(song)+'&artist='+encodeURIComponent(artist));
     const j=await r.json();
     if(j.error){out.innerHTML='<span class="err">没找到：'+j.error+'</span>';return;}
-    out.innerHTML='<span class="ok">✓ '+j.artist+' - '+j.title+'</span><br><code>'+j.audio_url+'</code>';
+    const tip = j.trial ? ' <span class="err">（只有 '+j.duration+' 秒试听片段）</span>'
+                        : ' <span class="ok">（'+Math.floor((j.duration||0)/60)+':'+('0'+((j.duration||0)%60)).slice(-2)+'）</span>';
+    out.innerHTML='<span class="ok">✓ '+j.artist+' - '+j.title+'</span>'+tip+'<br><code>'+j.audio_url+'</code>';
     document.getElementById('au').src=j.audio_url;
   }catch(e){out.innerHTML='<span class="err">请求失败：'+e+'</span>';}
 }
@@ -320,7 +436,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._text(INDEX_HTML, ctype="text/html; charset=utf-8")
 
         if path == "/health":
-            return self._json({"ok": True, "port": PORT, "uptime": int(time.time() - _started)})
+            return self._json({"ok": True, "port": PORT, "uptime": int(time.time() - _started),
+                               "login": LOGIN["logged_in"], "nickname": LOGIN["nickname"],
+                               "mode": LOGIN["mode"]})
 
         if path == "/stream_pcm":
             song = (qs.get("song") or [""])[0].strip()
@@ -399,9 +517,24 @@ class Handler(BaseHTTPRequestHandler):
 
         return self._json({"error": "not found", "path": path}, 404)
 
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path != "/login":
+            return self._json({"error": "not found", "path": parsed.path}, 404)
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length).decode("utf-8", "ignore") if length else ""
+        form = parse_qs(raw)
+        account = (form.get("account") or [""])[0].strip()
+        password = (form.get("password") or [""])[0]
+        if not account or not password:
+            return self._json({"ok": False, "message": "账号和密码都要填"}, 400)
+        ok, msg = do_login(account, password)
+        return self._json({"ok": ok, "message": msg, "nickname": LOGIN["nickname"],
+                           "mode": LOGIN["mode"]})
+
 
 def main():
-    load_options()
+    apply_login()
     ensure_session()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print("小智音乐接口服务已启动: http://0.0.0.0:%d" % PORT, flush=True)
