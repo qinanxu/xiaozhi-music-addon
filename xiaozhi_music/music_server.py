@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+小智音乐固件 - 点歌接口服务（Home Assistant 应用版）
+对接 xiaozhi-esp32-music 的 /stream_pcm 协议，音源使用网易云音乐（匿名，免费）。
+
+接口：
+  GET /                     网页版测试面板（浏览器里直接点歌试听）
+  GET /stream_pcm?song=歌名&artist=歌手
+      -> {"title": .., "artist": .., "audio_url": "http://本机:8080/audio/<id>", "lyric_url": "http://本机:8080/lyric/<id>"}
+  GET /audio/<id>   MP3 音频流（服务端代理，避免设备 UA 被 CDN 拒绝）
+  GET /lyric/<id>   LRC 歌词文本
+  GET /health       健康检查
+
+启动： python music_server.py [端口]
+依赖： pip install pyncm requests
+"""
+import html
+import json
+import os
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+import pyncm
+from pyncm.apis import cloudsearch, track
+
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("MUSIC_PORT", "8080"))
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+
+_session_lock = threading.Lock()
+_resolved = {}      # song_id -> (url, ts)
+_cache = {}         # query -> (payload, ts)
+_started = time.time()
+
+# 明显不是原唱/不适合点播的关键词
+BAD_WORDS = ("伴奏", "钢琴版", "翻唱", "cover", "remix", "dj", "纯音乐",
+             "片段", "剪辑", "铃声", "karaoke", "instrumental", "抖音")
+
+
+def ensure_session():
+    with _session_lock:
+        try:
+            pyncm.SetCurrentSession(pyncm.CreateNewSession())
+        except Exception as e:
+            print("[warn] session init:", e)
+
+
+def score(s, want_song, want_artist):
+    """原唱 + 歌名匹配优先，翻唱/伴奏类扣分"""
+    title = (s.get("name") or "").lower()
+    artists = " ".join(a.get("name", "") for a in (s.get("ar") or [])).lower()
+    want_song = (want_song or "").strip().lower()
+    want_artist = (want_artist or "").strip().lower()
+    pts = 0
+    if want_artist:
+        if want_artist in artists:
+            pts += 6
+        else:
+            pts -= 3
+    if title == want_song:
+        pts += 4
+    elif want_song and want_song in title:
+        pts += 1
+    for k in BAD_WORDS:
+        if k in title:
+            pts -= 4
+            break
+    # 歌名里出现别的名字（比如 "夜曲 (Favor 翻唱)"）小幅扣分
+    if want_song and want_song in title and len(title) - len(want_song) > 4:
+        pts -= 1
+    return pts
+
+
+# 用来在排序里带上查询上下文
+def resolve_song(song, artist):
+    """按歌名/歌手搜到一首可播放的曲子"""
+    for query in [(song + " " + artist).strip(), song]:
+        try:
+            res = cloudsearch.GetSearchResult(query, stype=1, limit=8)
+        except Exception as e:
+            print("[warn] search failed:", e)
+            continue
+        songs = (res.get("result") or {}).get("songs") or []
+        if not songs:
+            continue
+        ids = [s["id"] for s in songs]
+        try:
+            detail = track.GetTrackAudio(ids, bitrate=128000, encodeType="mp3")
+        except Exception as e:
+            print("[warn] url failed:", e)
+            continue
+        urls = {}
+        for item in detail.get("data") or []:
+            if item.get("url"):
+                urls[item["id"]] = item["url"]
+
+        candidates = [s for s in songs if s["id"] in urls]
+        if not candidates:
+            continue
+        best = max(candidates, key=lambda s: score(s, song, artist))
+        artists = best.get("ar") or [{}]
+        print("[pick] %s - %s (id %s)" % (
+            artists[0].get("name", "") if artists else "", best.get("name", ""), best["id"]))
+        return {
+            "id": best["id"],
+            "title": best.get("name", ""),
+            "artist": artists[0].get("name", "") if artists else "",
+            "url": urls[best["id"]],
+        }
+    return None
+
+
+def get_audio_url(song_id):
+    hit = _resolved.get(song_id)
+    if hit and time.time() - hit[1] < 900:
+        return hit[0]
+    try:
+        detail = track.GetTrackAudio([song_id], bitrate=128000, encodeType="mp3")
+        for item in detail.get("data") or []:
+            if item.get("url"):
+                _resolved[song_id] = (item["url"], time.time())
+                return item["url"]
+    except Exception as e:
+        print("[warn] refresh url failed:", e)
+    return None
+
+
+def get_lyric(song_id):
+    try:
+        data = track.GetTrackLyrics(song_id)
+        lrc = (data.get("lrc") or {}).get("lyric") or ""
+        if lrc.strip():
+            return lrc
+    except Exception as e:
+        print("[warn] lyric failed:", e)
+    return "[00:00.00] 暂无歌词\n"
+
+
+INDEX_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>小智音乐接口</title>
+<style>
+body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0f1115;color:#e8edf5;
+     margin:0;padding:28px;display:flex;justify-content:center}
+.card{width:100%;max-width:560px;background:#171a21;border:1px solid #262b36;border-radius:16px;padding:22px}
+h1{font-size:19px;margin:0 0 4px}.sub{color:#8b94a7;font-size:13px;margin-bottom:18px}
+.row{display:flex;gap:8px;margin-bottom:10px}
+input{flex:1;background:#0f1219;border:1px solid #2b3140;color:#e8edf5;border-radius:10px;padding:11px 13px;font-size:15px}
+input:focus{outline:none;border-color:#4c8dff}
+button{background:#4c8dff;border:0;color:#fff;border-radius:10px;padding:11px 18px;font-size:15px;cursor:pointer}
+button:active{opacity:.8}
+#out{margin-top:16px;font-size:14px;line-height:1.7;color:#b9c2d4;word-break:break-all}
+audio{width:100%;margin-top:12px}
+.ok{color:#5ad19a}.err{color:#ff7b7b}
+code{background:#0f1219;padding:2px 6px;border-radius:6px;font-size:12px}
+</style></head><body>
+<div class="card">
+  <h1>🎵 小智音乐接口</h1>
+  <div class="sub">服务运行中 · 端口 """ + str(PORT) + """ · 设备地址 <code>http://本机IP:""" + str(PORT) + """</code></div>
+  <div class="row"><input id="song" placeholder="歌名，如 夜曲"" onkeydown="if(event.key==='Enter')go()"></div>
+  <div class="row"><input id="artist" placeholder="歌手（可留空），如 周杰伦" onkeydown="if(event.key==='Enter')go()"></div>
+  <div class="row"><button onclick="go()">搜歌试听</button></div>
+  <audio id="au" controls></audio>
+  <div id="out"></div>
+</div>
+<script>
+async function go(){
+  const song=document.getElementById('song').value.trim();
+  const artist=document.getElementById('artist').value.trim();
+  const out=document.getElementById('out');
+  if(!song){out.innerHTML='<span class="err">先填歌名</span>';return;}
+  out.innerHTML='查询中…';
+  try{
+    const r=await fetch('/stream_pcm?song='+encodeURIComponent(song)+'&artist='+encodeURIComponent(artist));
+    const j=await r.json();
+    if(j.error){out.innerHTML='<span class="err">没找到：'+j.error+'</span>';return;}
+    out.innerHTML='<span class="ok">✓ '+j.artist+' - '+j.title+'</span><br><code>'+j.audio_url+'</code>';
+    document.getElementById('au').src=j.audio_url;
+  }catch(e){out.innerHTML='<span class="err">请求失败：'+e+'</span>';}
+}
+</script></body></html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "XiaoZhiMusic/1.1"
+
+    def log_message(self, fmt, *args):
+        print("[%s] %s" % (time.strftime("%H:%M:%S"), fmt % args))
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _text(self, text, code=200, ctype="text/plain; charset=utf-8"):
+        body = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _host(self):
+        host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
+        return "http://" + host
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path in ("/", "/index.html"):
+            return self._text(INDEX_HTML, ctype="text/html; charset=utf-8")
+
+        if path == "/health":
+            return self._json({"ok": True, "port": PORT, "uptime": int(time.time() - _started)})
+
+        if path == "/stream_pcm":
+            song = (qs.get("song") or [""])[0].strip()
+            artist = (qs.get("artist") or [""])[0].strip()
+            if not song:
+                return self._json({"error": "song required"}, 400)
+            key = song + "|" + artist
+            hit = _cache.get(key)
+            if hit and time.time() - hit[1] < 600:
+                payload = dict(hit[0])
+                payload["audio_url"] = self._host() + "/audio/%s" % payload["id"]
+                payload["lyric_url"] = self._host() + "/lyric/%s" % payload["id"]
+                print("[hit] %s -> %s - %s" % (key, payload["artist"], payload["title"]))
+                return self._json(payload)
+
+            ensure_session()
+            found = resolve_song(song, artist)
+            if not found:
+                print("[miss] %s" % key)
+                return self._json({"error": "song not found", "song": song}, 404)
+
+            _resolved[found["id"]] = (found["url"], time.time())
+            payload = {
+                "id": found["id"],
+                "title": found["title"],
+                "artist": found["artist"],
+                "audio_url": self._host() + "/audio/%s" % found["id"],
+                "lyric_url": self._host() + "/lyric/%s" % found["id"],
+                "duration": 0,
+            }
+            _cache[key] = (payload, time.time())
+            print("[ok] %s -> %s - %s" % (key, payload["artist"], payload["title"]))
+            return self._json(payload)
+
+        if path.startswith("/audio/"):
+            try:
+                song_id = int(path.rsplit("/", 1)[-1])
+            except ValueError:
+                return self._json({"error": "bad id"}, 400)
+            url = get_audio_url(song_id)
+            if not url:
+                return self._json({"error": "no url"}, 404)
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/mpeg")
+                    self.send_header("Accept-Ranges", "none")
+                    length = resp.headers.get("Content-Length")
+                    if length:
+                        self.send_header("Content-Length", length)
+                    self.end_headers()
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except Exception as e:
+                print("[warn] audio proxy failed:", e)
+            return
+
+        if path.startswith("/lyric/"):
+            try:
+                song_id = int(path.rsplit("/", 1)[-1])
+            except ValueError:
+                return self._json({"error": "bad id"}, 400)
+            return self._text(get_lyric(song_id))
+
+        return self._json({"error": "not found", "path": path}, 404)
+
+
+def main():
+    ensure_session()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print("小智音乐接口服务已启动: http://0.0.0.0:%d" % PORT, flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
