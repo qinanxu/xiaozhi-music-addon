@@ -395,17 +395,23 @@ def score(s, want_song, want_artist):
     pts = 0
     if want_artist:
         if want_artist in artists:
-            pts += 6
+            pts += 10          # 原唱（歌手对得上）权重拉高
         else:
-            pts -= 3
+            pts -= 6           # 别人唱的版本明显往后排
     if title == want_song:
-        pts += 4
+        pts += 5
     elif want_song and want_song in title:
         pts += 1
     for k in BAD_WORDS:
         if k in title:
-            pts -= 4
+            pts -= 8
             break
+    # 时长越长越可能是完整原曲，短片段再压一点
+    dur = (s.get("dt") or 0) / 1000.0 or (s.get("duration") or 0) / 1000.0
+    if dur >= 150:
+        pts += 1
+    elif dur and dur < 60:
+        pts -= 2
     # 歌名里出现别的名字（比如 "夜曲 (Favor 翻唱)"）小幅扣分
     if want_song and want_song in title and len(title) - len(want_song) > 4:
         pts -= 1
@@ -479,8 +485,8 @@ def resolve_song(song, artist):
 
     if not picks:
         return None
-    # 歌手对得上（>=6 分）最可信，哪怕只有试听片段也放这首原唱
-    strong = [p for sc, p in picks if sc >= 6]
+    # 歌手对得上（>=10 分）最可信，哪怕只有试听片段也放这首原唱
+    strong = [p for sc, p in picks if sc >= 10]
     if strong:
         return strong[0]
     # 否则优先能完整播放的版本，最后才退回试听
