@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""点歌服务入口：给 music_server 打上「原唱优先」补丁，然后启动服务。
+"""点歌服务入口：给 music_server 打上「原唱优先 + 不串歌」补丁，然后启动服务。
 
-只做一件事——换掉打分函数 score()，让搜索结果里原唱（歌手本人）的版本
-明显排在伴奏 / 翻唱 / 现场 / DJ 版前面：
-    歌手就是原唱            +15
-    歌手是原唱之一（合唱）   +8
-    歌手不是原唱            -12
-    歌名完全一致            +6
-    歌名包含                +2
-    伴奏 / 纯音乐 / 无人声  -25
-    翻唱 / DJ / 现场 / 版   -10
-    括号里带「版」          -6
-    完整时长（2 分钟以上）  +2
+两件事：
+1) 换掉打分函数 score()，让搜索结果里原唱（歌手本人）排前面：
+       歌手就是原唱            +15
+       歌手是原唱之一（合唱）   +8
+       歌手不是原唱            -12
+       歌名完全一致            +6
+       歌名包含                +2
+       歌名对不上              -15
+       伴奏 / 纯音乐 / 无人声  -25
+       翻唱 / DJ / 现场 / 版   -10
+       括号里带「版」          -6
+       完整时长（2 分钟以上）  +2
+2) 包一层 resolve_song()：选出来的歌名跟用户点的对不上，就返回「没找到」，
+   绝不拿别的歌顶替（以前点《夜曲》会放出《布拉格广场》就是这么来的）。
 
-music_server.resolve_song() 里的排序和「歌手对得上就放这首」的判断都走
-模块级的 score，所以在这里替换即可，不用改原文件。
+music_server 内部所有排序都走模块级的 score / resolve_song，这里替换即可。
 """
 import re
 import sys
@@ -57,14 +59,14 @@ def score(s, want_song, want_artist):
         else:
             pts -= 12
 
-    # 歌名匹配
+    # 歌名匹配（对不上就重罚，别再拿同歌手的其它歌顶替）
     if want_song:
         if title == want_song:
             pts += 6
         elif want_song in title:
             pts += 2
         else:
-            pts -= 3
+            pts -= 15
 
     # 伴奏 / 翻唱 / 现场等非原唱版本
     if any(k in title for k in HARD_BAD):
@@ -83,9 +85,27 @@ def score(s, want_song, want_artist):
     return pts
 
 
+_orig_resolve = ms.resolve_song
+
+
+def resolve_song(song, artist):
+    """歌名对不上就报「没找到」，绝不拿别的歌顶替。"""
+    picked = _orig_resolve(song, artist)
+    if not picked:
+        return None
+    want = (song or "").strip().lower()
+    got = (picked.get("title") or "").strip().lower()
+    if want and want not in got:
+        print("[gate] 丢弃不相关结果：点《%s》却搜到 %s - %s" %
+              (song, picked.get("artist"), picked.get("title")), flush=True)
+        return None
+    return picked
+
+
 def main():
     ms.score = score
-    print("[patch] 已启用原唱优先打分", flush=True)
+    ms.resolve_song = resolve_song
+    print("[patch] 已启用「原唱优先 + 不串歌」", flush=True)
     if len(sys.argv) > 1:
         ms.PORT = int(sys.argv[1])
     ms.main()
